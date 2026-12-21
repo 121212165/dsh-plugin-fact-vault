@@ -82,3 +82,14 @@ export function renderFound(scored: ScoredFact[], limit: number): string {
     .map((entry) => `  [#${entry.fact.id}] ${entry.fact.text}${entry.fact.tags.length ? `  [${entry.fact.tags.join(',')}]` : ''}`)
     .join('\n');
 }
+
+/** User-visible note for malformed library lines skipped during a read. */
+export function skippedNote(skipped: number): string {
+  return skipped > 0 ? `（另跳过 ${skipped} 行无法解析的记录）` : '';
+}
+
+export function withSkippedNote(text: string, skipped: number): string {
+  const note = skippedNote(skipped);
+  if (!note) return text;
+  return text ? `${text}\n${note}` : note;
+}
