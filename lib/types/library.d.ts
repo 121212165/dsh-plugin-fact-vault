@@ -23,4 +23,7 @@ export interface ScoredFact {
 export declare function findFacts(items: Fact[], query: string): ScoredFact[];
 export declare function renderList(items: Fact[]): string;
 export declare function renderFound(scored: ScoredFact[], limit: number): string;
+/** User-visible note for malformed library lines skipped during a read. */
+export declare function skippedNote(skipped: number): string;
+export declare function withSkippedNote(text: string, skipped: number): string;
 //# sourceMappingURL=library.d.ts.map

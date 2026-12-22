@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseLibrary, findFacts, renderList, renderFound, nextId, type Fact } from '../src/library.ts';
+import { parseLibrary, findFacts, renderList, renderFound, nextId, skippedNote, withSkippedNote, type Fact } from '../src/library.ts';
 
 const fact = (over: Partial<Fact>): Fact => ({ v: 1, id: '1', text: '', tags: [], at: '2026-09-29T00:00:00.000Z', ...over });
 
@@ -41,4 +41,12 @@ test('empty results and rendering', () => {
   const text = renderList([fact({ id: '2', text: '记一笔', tags: ['工作'] })]);
   assert.ok(text.includes('[#2] 记一笔  [工作]'));
   assert.ok(renderFound([ { fact: fact({ id: '1', text: 'x' }), score: 3 } ], 10).includes('[#1]'));
+});
+
+test('skipped-line note is only appended when malformed lines were skipped', () => {
+  assert.equal(skippedNote(0), '');
+  assert.equal(withSkippedNote('正文', 0), '正文');
+  assert.equal(skippedNote(3), '（另跳过 3 行无法解析的记录）');
+  assert.equal(withSkippedNote('正文', 3), '正文\n（另跳过 3 行无法解析的记录）');
+  assert.equal(withSkippedNote('', 2), '（另跳过 2 行无法解析的记录）');
 });

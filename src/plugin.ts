@@ -11,7 +11,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, appendFileSyn
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { parseLibrary, findFacts, renderList, renderFound, nextId, type Fact } from './library.ts';
+import { parseLibrary, parseLine, findFacts, renderList, renderFound, nextId, withSkippedNote, type Fact } from './library.ts';
 
 export const name = 'fact-vault';
 export const inject = ['commands', 'tools'];
@@ -30,6 +30,41 @@ export const Config = Schema.object({
 
 export function expandHome(path: string): string {
   return path.startsWith('~') ? join(homedir(), path.slice(1)) : path;
+}
+
+/** Split a file into original chunks that keep their own line endings, so a
+ * rewrite can leave untouched lines (including malformed ones) byte-identical. */
+function splitRawLines(content: string): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] === '\n') {
+      chunks.push(content.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < content.length) chunks.push(content.slice(start));
+  return chunks;
+}
+
+/** Turn filesystem path failures into a readable message instead of a raw
+ * EISDIR/ENOTDIR/EEXIST dump in command and tool output. */
+export function formatStoreError(error: unknown, libraryPath: string): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  const detail = error instanceof Error ? error.message : String(error);
+  switch (code) {
+    case 'EISDIR':
+      return `事实库不可用（${libraryPath}）：目标路径是目录，无法作为库文件读取。`;
+    case 'ENOTDIR':
+      return `事实库不可用（${libraryPath}）：路径中的某一级不是目录。`;
+    case 'EEXIST':
+      return `事实库不可用（${libraryPath}）：目标路径被同名文件占用，无法创建目录。`;
+    case 'EACCES':
+    case 'EPERM':
+      return `事实库不可用（${libraryPath}）：没有读写权限。`;
+    default:
+      return `事实库操作失败（${libraryPath}）：${detail}。`;
+  }
 }
 
 export const LOCK_TIMEOUT_MS = 400;
@@ -73,18 +108,26 @@ export class FactStore {
     this.path = libraryPath ? expandHome(libraryPath) : join(homedir(), '.dsh', 'fact-vault', 'facts.jsonl');
   }
 
-  load(): Fact[] {
-    if (!existsSync(this.path)) return [];
-    return parseLibrary(readFileSync(this.path, 'utf8')).items;
+  readWithStats(): { items: Fact[]; skipped: number } {
+    if (!existsSync(this.path)) return { items: [], skipped: 0 };
+    return parseLibrary(readFileSync(this.path, 'utf8'));
   }
 
-  save(items: Fact[]): void {
+  load(): Fact[] {
+    return this.readWithStats().items;
+  }
+
+  private writeRaw(content: string): void {
     const dir = dirname(this.path);
     mkdirSync(dir, { recursive: true });
     // temp+rename: a crash mid-write must never leave a torn library behind
-    const tmp = join(dir, `.facts-${process.pid}-${Date.now()}.tmp`);
-    writeFileSync(tmp, items.map((item) => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+    const tmp = join(dir, `.facts-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
+    writeFileSync(tmp, content, 'utf8');
     renameSync(tmp, this.path);
+  }
+
+  save(items: Fact[]): void {
+    this.writeRaw(items.map((item) => JSON.stringify(item)).join('\n') + '\n');
   }
 
   /** Append-only save: two processes saving concurrently each keep their line,
@@ -92,6 +135,46 @@ export class FactStore {
   append(item: Fact): void {
     mkdirSync(dirname(this.path), { recursive: true });
     appendFileSync(this.path, JSON.stringify(item) + '\n', 'utf8');
+  }
+
+  /** Remove every valid fact whose id matches, rewriting atomically while
+   * copying malformed lines (and their original line endings) verbatim. A
+   * missing id or missing library never rewrites or creates the file. */
+  removeById(id: string): { removed: Fact | null; skipped: number } {
+    if (!existsSync(this.path)) return { removed: null, skipped: 0 };
+    mkdirSync(dirname(this.path), { recursive: true });
+    const lockPath = `${this.path}.lock`;
+    const locked = acquireLock(lockPath);
+    if (!locked) this.warn?.('fact-vault lock busy — removed without lock');
+    try {
+      if (!existsSync(this.path)) return { removed: null, skipped: 0 };
+      const content = readFileSync(this.path, 'utf8');
+      const kept: string[] = [];
+      let removed: Fact | null = null;
+      let skipped = 0;
+      for (const chunk of splitRawLines(content)) {
+        if (!chunk.trim()) {
+          kept.push(chunk);
+          continue;
+        }
+        const fact = parseLine(chunk);
+        if (!fact) {
+          skipped++;
+          kept.push(chunk);
+          continue;
+        }
+        if (fact.id === id) {
+          removed ??= fact;
+          continue;
+        }
+        kept.push(chunk);
+      }
+      if (!removed) return { removed: null, skipped };
+      this.writeRaw(kept.join(''));
+      return { removed, skipped };
+    } finally {
+      if (locked) releaseLock(lockPath);
+    }
   }
 
   /** The one write path for id-allocating mutations: load nextId and append
@@ -129,7 +212,8 @@ export function apply(ctx: Context, config: Config): void {
       const input = String(rawInput ?? '').trim();
       const [verb, ...rest] = input.split(/\s+/);
       const argument = rest.join(' ');
-      if (verb === 'save' && argument) {
+      if (verb === 'save') {
+        if (!argument) return { kind: 'error', text: '没有正文。写成 `/fact save <文本[#标签]>`。' };
         const [text, tagPart] = argument.split('#');
         const tags = (tagPart ?? '').split('#').map((tag) => tag.trim()).filter(Boolean);
         const body = (text ?? '').trim();
@@ -138,20 +222,19 @@ export function apply(ctx: Context, config: Config): void {
         return { kind: 'success', text: `已记录 #${fact.id}：${fact.text}` };
       }
       if (verb === 'find') {
-        const scored = findFacts(store.load(), argument);
-        return { kind: 'success', text: renderFound(scored, config.limit) };
+        const { items, skipped } = store.readWithStats();
+        const scored = findFacts(items, argument);
+        return { kind: 'success', text: withSkippedNote(renderFound(scored, config.limit), skipped) };
       }
-      if (verb === 'list' || !verb) return { kind: 'success', text: renderList(store.load()) };
+      if (verb === 'list' || !verb) {
+        const { items, skipped } = store.readWithStats();
+        return { kind: 'success', text: withSkippedNote(renderList(items), skipped) };
+      }
       if (verb === 'rm') {
-        let removed: Fact | null = null;
-        store.mutate((view) => {
-          const items = view.load();
-          const kept = items.filter((item) => item.id !== argument);
-          if (kept.length !== items.length) removed = items.find((item) => item.id === argument) ?? null;
-          view.save(kept);
-        });
-        if (!removed) return { kind: 'error', text: `没有 #${argument}` };
-        return { kind: 'success', text: `已删除 #${argument}` };
+        if (!argument) return { kind: 'error', text: '用法：/fact rm <id>。' };
+        const { removed, skipped } = store.removeById(argument);
+        if (!removed) return { kind: 'error', text: withSkippedNote(`没有 #${argument}`, skipped) };
+        return { kind: 'success', text: withSkippedNote(`已删除 #${argument}`, skipped) };
       }
       return { kind: 'error', text: `看不懂 "${verb}"。用法：save <text[#tag]> · find <kw> · list · rm <id>` };
   };
@@ -164,7 +247,7 @@ export function apply(ctx: Context, config: Config): void {
       try {
         return factHandler({ rawInput });
       } catch (error) {
-        return { kind: 'error' as const, text: `命令 fact 内部出错：${String(error)}。重试一次；持续出现请反馈。` };
+        return { kind: 'error' as const, text: formatStoreError(error, store.path) };
       }
     },
   });
@@ -188,7 +271,12 @@ export function apply(ctx: Context, config: Config): void {
         rawInput: value,
       }),
       async execute(args) {
-        return renderFound(findFacts(store.load(), args.query), config.limit);
+        try {
+          const { items, skipped } = store.readWithStats();
+          return withSkippedNote(renderFound(findFacts(items, args.query), config.limit), skipped);
+        } catch (error) {
+          throw new Error(formatStoreError(error, store.path));
+        }
       },
     }),
   );
@@ -214,12 +302,16 @@ export function apply(ctx: Context, config: Config): void {
         rawInput: value,
       }),
       async execute(args) {
-        const text = String(args.text ?? '').replace(/\s+/g, ' ').trim();
-        if (!text) return '内容为空，未入库。给一句事实正文。';
-        const tags = [...new Set((args.tags ?? []).map((tag) => String(tag).replace(/^#/, '').trim().toLowerCase()).filter(Boolean))];
-        const fact = saveFact(text, tags);
-        const hint = fact.tags.length ? `fact_find ${fact.tags[0]}` : 'fact_find <关键词>';
-        return `已记录 #${fact.id}：${fact.text}（不注入系统提示；用 ${hint} 召回）`;
+        try {
+          const text = String(args.text ?? '').replace(/\s+/g, ' ').trim();
+          if (!text) return '内容为空，未入库。给一句事实正文。';
+          const tags = [...new Set((args.tags ?? []).map((tag) => String(tag).replace(/^#/, '').trim().toLowerCase()).filter(Boolean))];
+          const fact = saveFact(text, tags);
+          const hint = fact.tags.length ? `fact_find ${fact.tags[0]}` : 'fact_find <关键词>';
+          return `已记录 #${fact.id}：${fact.text}（不注入系统提示；用 ${hint} 召回）`;
+        } catch (error) {
+          throw new Error(formatStoreError(error, store.path));
+        }
       },
     }),
   );
